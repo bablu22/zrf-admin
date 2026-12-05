@@ -1,0 +1,157 @@
+# Deploy zrf-admin to AWS Amplify on every push to main.
+# Same pattern as zrf-client: GitHub Actions starts an Amplify Hosting job.
+#
+# Required GitHub secrets are listed in README_AMPLIFY.md.
+
+name: Deploy to AWS Amplify
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  AMPLIFY_BRANCH: main
+
+concurrency:
+  group: amplify-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Trigger Amplify build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Start Amplify job and wait until SUCCEED
+        env:
+          AMPLIFY_APP_ID: ${{ secrets.AMPLIFY_APP_ID }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${AMPLIFY_APP_ID}" ]; then
+            echo "AMPLIFY_APP_ID GitHub secret is missing."
+            exit 1
+          fi
+
+          # Normalize AWS CLI text output. With --max-items, --output text can
+          # append a pagination NextToken line ("None"), which breaks GetJob.
+          normalize_job_id() {
+            printf '%s' "$1" | tr -d '\r' | awk 'NF { print; exit }' | tr -d '[:space:]'
+          }
+
+          is_valid_job_id() {
+            [[ "${1}" =~ ^[0-9]+$ ]]
+          }
+
+          find_active_job() {
+            local raw
+            raw=$(aws amplify list-jobs \
+              --app-id "$AMPLIFY_APP_ID" \
+              --branch-name "$AMPLIFY_BRANCH" \
+              --max-results 10 \
+              --no-paginate \
+              --query 'jobSummaries[?status==`PENDING` || status==`PROVISIONING` || status==`RUNNING` || status==`CANCELLING`].jobId | [0]' \
+              --output text 2>/dev/null || true)
+            normalize_job_id "$raw"
+          }
+
+          JOB_ID=$(find_active_job)
+          if is_valid_job_id "${JOB_ID}"; then
+            echo "Amplify already has job ${JOB_ID} in progress on ${AMPLIFY_BRANCH}."
+            echo "Waiting for that job instead of starting another (LimitExceededException)."
+          else
+            echo "Starting Amplify RELEASE job for app ${AMPLIFY_APP_ID} branch ${AMPLIFY_BRANCH}"
+            set +e
+            START_ERR=$(mktemp)
+            RAW_JOB_ID=$(aws amplify start-job \
+              --app-id "$AMPLIFY_APP_ID" \
+              --branch-name "$AMPLIFY_BRANCH" \
+              --job-type RELEASE \
+              --query 'jobSummary.jobId' \
+              --output text 2>"$START_ERR")
+            START_RC=$?
+            set -e
+            JOB_ID=$(normalize_job_id "${RAW_JOB_ID:-}")
+            if [ "$START_RC" -ne 0 ]; then
+              if grep -q LimitExceededException "$START_ERR"; then
+                echo "StartJob raced with an in-progress job. Attaching to it."
+                cat "$START_ERR"
+                sleep 5
+                JOB_ID=$(find_active_job)
+              else
+                cat "$START_ERR"
+                exit "$START_RC"
+              fi
+            fi
+          fi
+
+          if ! is_valid_job_id "${JOB_ID}"; then
+            echo "Could not start or find a valid Amplify job id (got: '${JOB_ID:-empty}')."
+            echo "Check Amplify Console → Hosting → Deployments, and that auto-build is OFF."
+            exit 1
+          fi
+
+          echo "Job ID: ${JOB_ID}"
+          echo "Watch in the Amplify Console → Hosting → Deployments"
+
+          DEADLINE=$((SECONDS + 1200))
+          while true; do
+            STATUS=$(aws amplify get-job \
+              --app-id "$AMPLIFY_APP_ID" \
+              --branch-name "$AMPLIFY_BRANCH" \
+              --job-id "$JOB_ID" \
+              --query 'job.summary.status' \
+              --output text | tr -d '[:space:]')
+
+            echo "Amplify job status: ${STATUS}"
+
+            case "$STATUS" in
+              SUCCEED)
+                echo "Amplify deploy succeeded."
+                exit 0
+                ;;
+              FAILED|CANCELLED)
+                echo "Amplify deploy failed with status ${STATUS}."
+                echo "---- Amplify job steps ----"
+                aws amplify get-job \
+                  --app-id "$AMPLIFY_APP_ID" \
+                  --branch-name "$AMPLIFY_BRANCH" \
+                  --job-id "$JOB_ID" \
+                  --query 'job.steps[].{name:stepName,status:status,reason:statusReason}' \
+                  --output table || true
+                echo "---- Amplify step logs ----"
+                LOG_URLS=$(aws amplify get-job \
+                  --app-id "$AMPLIFY_APP_ID" \
+                  --branch-name "$AMPLIFY_BRANCH" \
+                  --job-id "$JOB_ID" \
+                  --query 'job.steps[].logUrl' \
+                  --output text)
+                for url in $LOG_URLS; do
+                  if [ -n "$url" ] && [ "$url" != "None" ]; then
+                    echo "----- log: $url -----"
+                    curl -fsSL "$url" || true
+                    echo
+                  fi
+                done
+                exit 1
+                ;;
+            esac
+
+            if [ "$SECONDS" -ge "$DEADLINE" ]; then
+              echo "Timed out waiting for Amplify job ${JOB_ID}."
+              exit 1
+            fi
+
+            sleep 20
+          done

@@ -1,0 +1,30 @@
+export const tagTypesList = [
+  "programm",
+  "activity",
+  "report",
+  "video",
+  "gallery",
+  "committee",
+  "banner",
+  "user",
+  "admin",
+  "service",
+  "folder",
+  "project",
+  "whatwedo",
+  "introduction",
+  "education",
+  "message",
+  "about",
+  "membership",
+  "contact",
+  "donation",
+  "overview",
+  'ebook',
+  'information',
+  'subscribe',
+  "registration",
+  "registrationEmail"
+] as const;
+
+export type TagType = typeof tagTypesList[number];
